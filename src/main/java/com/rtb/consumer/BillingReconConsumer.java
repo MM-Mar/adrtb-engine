@@ -22,6 +22,10 @@ import com.rtb.dto.BidEvent;
  * 先 {@code INSERT IGNORE processed_event(event_id, 'billing-recon')}，
  * 影响行数=0 说明该事件本组已处理过，直接跳过；再写 {@code billing_event}
  * （唯一键 event_id，重复投递 {@code ON DUPLICATE KEY UPDATE} 不产生重复账单）。
+ *
+ * <p><b>位点确认时机</b>：事务提交后才 ack（{@link BidEventConsumerSupport#ackAfterCommit}），
+ * 避免「位点已提交但业务写回滚」导致计费事件永久丢失。
+ * 兜底事件 / 无 adId 事件直接跳过（{@link BidEventConsumerSupport#shouldSkip}）。
  */
 @Slf4j
 @Component
@@ -40,12 +44,19 @@ public class BillingReconConsumer {
     public void onEvent(ConsumerRecord<String, String> rec, Acknowledgment ack) {
         try {
             BidEvent e = objectMapper.readValue(rec.value(), BidEvent.class);
+            // 0) 兜底广告 / 空广告：不是真实计费，跳过（仍需 ack，否则会无限重投）
+            if (BidEventConsumerSupport.shouldSkip(e)) {
+                log.debug("billing-recon 跳过兜底/空广告事件 eventId={} adId={} fallback={}",
+                        e.getEventId(), e.getAdId(), e.isFallback());
+                BidEventConsumerSupport.ackAfterCommit(ack);
+                return;
+            }
             // 1) 幂等去重：本组已处理过则跳过
             int inserted = jdbc.update(
                     "INSERT IGNORE INTO processed_event(event_id, grp) VALUES(?, ?)",
                     e.getEventId(), "billing-recon");
             if (inserted == 0) {
-                ack.acknowledge();
+                BidEventConsumerSupport.ackAfterCommit(ack);
                 return;
             }
             // 2) 落计费事件（唯一键 event_id 防重复记账）
@@ -58,7 +69,8 @@ public class BillingReconConsumer {
                     e.getAdvertiserId(),
                     e.getPayPrice(),
                     e.getTs());
-            ack.acknowledge();
+            // 3) 提交后再 ack
+            BidEventConsumerSupport.ackAfterCommit(ack);
         } catch (Exception ex) {
             log.error("billing-recon 处理失败（未 ack，将重投）event={}: {}", rec.value(), ex.getMessage());
             // 重新抛出：触发 @Transactional 回滚，去重标记与业务写同进同退；不 ack → 重投重试

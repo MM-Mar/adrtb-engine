@@ -23,6 +23,7 @@ import com.rtb.dto.BidEvent;
  * 作为大盘统计的数据源（避免每次查询都扫全量明细）。
  *
  * <p>幂等与 billing-recon 一致：先去重表，再 upsert 累加（重复投递只生效一次）。
+ * 位点在事务提交后才确认；兜底 / 空广告事件跳过（不计入曝光与消耗）。
  */
 @Slf4j
 @Component
@@ -44,11 +45,17 @@ public class HourlyPreaggConsumer {
     public void onEvent(ConsumerRecord<String, String> rec, Acknowledgment ack) {
         try {
             BidEvent e = objectMapper.readValue(rec.value(), BidEvent.class);
+            if (BidEventConsumerSupport.shouldSkip(e)) {
+                log.debug("hourly-preagg 跳过兜底/空广告事件 eventId={} adId={} fallback={}",
+                        e.getEventId(), e.getAdId(), e.isFallback());
+                BidEventConsumerSupport.ackAfterCommit(ack);
+                return;
+            }
             int inserted = jdbc.update(
                     "INSERT IGNORE INTO processed_event(event_id, grp) VALUES(?, ?)",
                     e.getEventId(), "hourly-preagg");
             if (inserted == 0) {
-                ack.acknowledge();
+                BidEventConsumerSupport.ackAfterCommit(ack);
                 return;
             }
             String hour = LocalDateTime.ofInstant(
@@ -58,7 +65,7 @@ public class HourlyPreaggConsumer {
                     "INSERT INTO bid_stat_hourly(stat_hour, ad_id, impressions, spend) VALUES(?,?,1,?) "
                             + "ON DUPLICATE KEY UPDATE impressions=impressions+1, spend=spend+VALUES(spend)",
                     hour, e.getAdId(), spend);
-            ack.acknowledge();
+            BidEventConsumerSupport.ackAfterCommit(ack);
         } catch (Exception ex) {
             log.error("hourly-preagg 处理失败（未 ack，将重投）event={}: {}", rec.value(), ex.getMessage());
             // 重新抛出：触发 @Transactional 回滚，去重标记与累加业务写同进同退；不 ack → 重投重试
