@@ -14,7 +14,6 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -81,10 +80,9 @@ class BidFlowTest {
                 .andExpect(jsonPath("$.data.priceMode").value(1))
                 .andExpect(jsonPath("$.data.candidateCnt").value(2));
 
-        // 同步链路：余额不足的高出价广告（900001）应在扣减失败后回写 status=3
-        Integer status = jdbcTemplate.queryForObject(
-                "SELECT status FROM ad WHERE id = 900001", Integer.class);
-        assertEquals(3, status, "预算耗尽应回写 status=3");
+        // 同步链路：余额不足的高出价广告（900001）应由 ExhaustedBuffer 异步回写 status=3。
+        // 回写走 50ms 攒批窗口，不是请求返回时已完成，因此必须轮询等待（否则存在竞态）。
+        awaitAdStatus(900001L, 3);
 
         // 异步旁路：三个消费组各自消费同一条 bid_event（真投真消费）
         awaitRowsByAdId("billing_event", "billing-recon");
@@ -129,6 +127,22 @@ class BidFlowTest {
                         .content("{\"region\":\"440318\","))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value(400));
+    }
+
+    /** 轮询等待广告状态变为期望值；超时则失败并打印实际状态。 */
+    private void awaitAdStatus(long adId, int expected) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS;
+        Integer last = null;
+        while (System.currentTimeMillis() < deadline) {
+            last = jdbcTemplate.queryForObject(
+                    "SELECT status FROM ad WHERE id = ?", Integer.class, adId);
+            if (last != null && last == expected) {
+                return;
+            }
+            Thread.sleep(50);
+        }
+        fail("广告 " + adId + " 未在 " + AWAIT_TIMEOUT_MS + "ms 内变为 status=" + expected
+                + "，实际=" + last);
     }
 
     /** 轮询等待指定消费组把本轮事件（ad_id=900002）落库；超时则失败并指出是哪个组。 */

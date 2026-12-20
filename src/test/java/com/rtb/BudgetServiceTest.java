@@ -25,7 +25,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>直接验证 M3 Lua 原子扣减的两种结果：
  * ① 预算充足 -> 返回 true 且余额按分精确扣减；
- * ② 余额不足 -> 返回 false 且回写 MySQL status=3（检索阶段即被排除）。
+ * ② 余额不足 -> 返回 false 且余额保持不变。
+ *
+ * <p><b>注意职责边界</b>：M9 起 {@code deduct()} 只做 Redis 原子扣减，不再内嵌 MySQL 状态写。
+ * 「余额不足 → 回写 ad.status=3」由 {@code BidService} 在计费相位之外投递
+ * {@code ExhaustedBuffer} 异步完成，端到端断言见 {@link BidFlowTest}。
  *
  * <p>真连 Kafka：上下文含 Kafka 生产者/消费者与 {@code KafkaAdmin}（建 topic），
  * 故需 Kafka broker 可用（本地 docker-compose / CI services）。
@@ -74,12 +78,14 @@ class BudgetServiceTest {
     }
 
     @Test
-    void deduct_failsAndMarksExhaustedWhenBudgetInsufficient() {
+    void deduct_failsWhenBudgetInsufficient() {
         boolean ok = budgetService.deduct(900011L, new BigDecimal("0.01"), new BigDecimal("5.00"));
         assertFalse(ok, "余额不足应扣减失败");
 
-        Integer status = jdbcTemplate.queryForObject(
-                "SELECT status FROM ad WHERE id = 900011", Integer.class);
-        assertEquals(3, status, "余额不足应回写 status=3");
+        // 只断言 Redis 侧语义：未发生扣减，余额保持播种值。
+        // status=3 的回写已移出 deduct()（见类注释），由 ExhaustedBuffer 异步完成。
+        BigDecimal balance = budgetService.getBalance(900011L, new BigDecimal("0.01"));
+        assertEquals(0, balance.compareTo(new BigDecimal("0.01")),
+                "余额不足时不应扣减，余额应保持原值");
     }
 }
