@@ -61,6 +61,17 @@ spring:
         enable.idempotence: true
         linger.ms: 5
         batch.size: 32768
+        # ===== 旁路不可阻塞主链路 =====
+        # send() 在「等元数据」「缓冲区满」两种情况下会在调用线程上阻塞：
+        #   · 默认 max.block.ms=60000 → broker 不可达时单次 /bid 可能卡 60s；
+        #   · 默认 delivery.timeout.ms=120000 → 重试窗口过长，失败事件迟迟不释放缓冲。
+        # 这里把最坏阻塞压到 100ms（竞价 SLA 是 1000ms），并用 request.timeout.ms
+        # 收窄单次请求上限（delivery.timeout.ms 必须 >= linger.ms + request.timeout.ms）。
+        # 后果：Kafka 故障时部分事件丢失——这正是「明细可丢、计费事件不可丢」之外的
+        # 取舍：宁可丢旁路事件，也不能拖垮竞价响应。
+        max.block.ms: 100
+        request.timeout.ms: 3000
+        delivery.timeout.ms: 5000
     consumer:
       group-id: rtb-engine
       auto-offset-reset: latest

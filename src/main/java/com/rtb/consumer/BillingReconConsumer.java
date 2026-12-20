@@ -35,7 +35,13 @@ public class BillingReconConsumer {
         this.objectMapper = objectMapper;
     }
 
-    @KafkaListener(groupId = "billing-recon", topics = "${rtb.kafka.topic:bid_event}")
+    /**
+     * {@code auto-offset-reset=earliest}：计费对账属于「不可丢」数据，新建消费组
+     * 或位点被清理后必须从头重放，而不是跳过启动前的历史事件（全局默认是 latest，
+     * 对 hourly-preagg / freq-antifraud 这类统计组可接受，对计费组不可接受）。
+     */
+    @KafkaListener(groupId = "billing-recon", topics = "${rtb.kafka.topic:bid_event}",
+            properties = {"auto-offset-reset=earliest"})
     @Transactional
     public void onEvent(ConsumerRecord<String, String> rec, Acknowledgment ack) {
         try {
