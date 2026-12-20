@@ -1,98 +1,32 @@
-# RTB 投放引擎 · 中间件环境（全新实例变体）
+# RTB 投放引擎 · 中间件
 #
-# 本文件的容器名 / 数据卷名统一带 rtb2- 前缀，与旧实例（rtb-mysql /
-# rtb-redis / rtb-kafka + mysql-data / kafka-data）完全隔离：
-#   —— 旧容器原样保留，数据不丢；
-#   —— 新容器用全新数据卷，启动即为空库，可重新造数 / 压测。
+# 本文件只负责 **Kafka**。
+# MySQL / Redis 请使用本机已有的实例（与其它项目共用即可），原因：
+#   · 3306 / 6379 常被其它容器或本机服务占用，compose 再起一套会因端口冲突启动失败；
+#   · 本项目的表都建在独立库 `rtb` 里，与别的项目共用实例互不影响。
 #
 # 用法：
-#   1) 先释放旧容器占用的宿主机端口（不删容器、不动旧数据卷）：
-#        docker stop rtb-mysql rtb-redis rtb-kafka
-#   2) 启动新实例：
-#        docker compose up -d        # 创建 rtb2-* 容器 + 全新数据卷
-#        docker compose ps           # 确认三个都是 healthy
-#        docker compose down         # 停止新实例（保留 rtb2 数据卷）
-#        docker compose down -v      # 停止并删除 rtb2 数据卷（慎用）
+#   1) 确认本机 MySQL / Redis 可连（默认 127.0.0.1:3306 / 6379）：
+#        docker ps | grep -E "mysql|redis"
+#   2) 只起 Kafka：
+#        docker compose up -d          # 创建 rtb2-kafka + kafka-data-rtb2 数据卷
+#        docker compose ps             # 确认 healthy
+#        docker compose down           # 停 Kafka（保留数据卷）
+#        docker compose down -v        # 停 Kafka 并删数据卷（慎用）
+#   3) 建库建表（库名 rtb）：
+#        docker exec -i <mysql容器> mysql -uroot -p --default-character-set=utf8mb4 rtb < sql/all-schema.sql
+#        docker exec -i <mysql容器> mysql -uroot -p --default-character-set=utf8mb4 rtb < sql/seed-demo.sql
+#      ⚠ 必须带 --default-character-set=utf8mb4，否则造数里的中文标题会存成乱码。
+#   4) 启动应用（MySQL 有密码时用环境变量 DB_PASSWORD 传入，无需改配置文件）：
+#        DB_PASSWORD=yourpass mvn spring-boot:run      # Git Bash / Linux
+#        $env:DB_PASSWORD="yourpass"; mvn spring-boot:run   # PowerShell
 #
 # 约定：中间件由人工启动，本项目不提供自动起容器的脚本。
 #       服务本身跑在宿主：mvn spring-boot:run 或 java -jar target/*.jar
-#
-# 启动前请确认 Docker Desktop 内存分配 >= 8GB：
-#       MySQL 装 1000 万行 + Kafka JVM + 宿主 JVM 同时运行，2GB 会 OOM。
 
 name: rtb2
 
 services:
-
-  # ---------------------------------------------------------------------
-  # MySQL 8.0 —— 广告/定向/竞价明细/计费事件/小时汇总
-  # 只用于本地演示，不设密码。切勿用于任何非本地环境。
-  # ---------------------------------------------------------------------
-  mysql:
-    image: mysql:8.0
-    container_name: rtb2-mysql
-    restart: unless-stopped
-    ports:
-      - "3306:3306"
-    environment:
-      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
-      MYSQL_ROOT_HOST: "%"
-      MYSQL_DATABASE: rtb
-      # 造数需要 LOAD DATA LOCAL INFILE，MySQL 8 默认关闭
-      LANG: C.UTF-8
-    command:
-      - --character-set-server=utf8mb4
-      - --collation-server=utf8mb4_0900_ai_ci
-      # 造数走 LOAD DATA LOCAL INFILE：CSV 由客户端（容器内 mysql 进程）
-      # 读取后经协议传给服务端，因此不依赖 secure-file-priv 的路径白名单。
-      - --local-infile=1
-      - --max-connections=500
-      - --innodb-buffer-pool-size=512M
-      # 导入/查询期间减少刷盘抖动，压测数据更稳定
-      - --innodb-flush-log-at-trx-commit=2
-      - --slow-query-log=1
-      - --long-query-time=0.1
-    volumes:
-      - mysql-data-rtb2:/var/lib/mysql
-      # 造数用CSV 挂载点。不用 docker cp 往容器里塞文件：
-      # MySQL 8 镜像的 ENTRYPOINT 会重建 /tmp，导致 cp 进去的文件静默消失
-      #（表现为命令报 Copied 但 ls 看不到文件）。
-      - ./data:/data:ro
-    healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 40s
-
-  # ---------------------------------------------------------------------
-  # Redis 7 —— 预算余额 / Lua 原子扣减 / 频次与反作弊中间态
-  # 本地演示不设密码。
-  # ---------------------------------------------------------------------
-  redis:
-    image: redis:7-alpine
-    container_name: rtb2-redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    command:
-      - redis-server
-      - --appendonly
-      - "no"
-      - --save
-      - ""
-      # 预聚合结果落到 MySQL，Redis 只做实时态，持久化意义不大；
-      # 关掉持久化可减少压测时的磁盘抖动
-      - --maxmemory
-      - 512mb
-      - --maxmemory-policy
-      - noeviction
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 5s
 
   # ---------------------------------------------------------------------
   # Kafka 3.7 —— 竞价事件旁路（bid_event 主题，3 个消费组）
@@ -142,5 +76,7 @@ services:
       start_period: 30s
 
 volumes:
-  mysql-data-rtb2:
+  # 显式命名（不带 compose 项目前缀），与 `docker run -v kafka-data-rtb2:...` 创建的卷同名，
+  # 便于已手工建过卷的环境无缝接管、数据不丢。
   kafka-data-rtb2:
+    name: kafka-data-rtb2

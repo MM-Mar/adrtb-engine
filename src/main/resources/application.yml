@@ -13,7 +13,12 @@ spring:
     name: rtb-engine
 
   datasource:
-    # 本地演示环境不设密码，对应 docker-compose.yml 的 MYSQL_ALLOW_EMPTY_PASSWORD
+    # 空密码是 docker-compose 演示环境的默认值（MYSQL_ALLOW_EMPTY_PASSWORD）。
+    # 若本机 MySQL 的 root 设了密码，用环境变量 DB_PASSWORD 覆盖即可，无需改文件：
+    #   Windows CMD:        set DB_PASSWORD=root && mvn spring-boot:run
+    #   PowerShell:         $env:DB_PASSWORD="root"; mvn spring-boot:run
+    #   Git Bash / Linux:   DB_PASSWORD=root mvn spring-boot:run
+    # 同理端口被占用时可用 DB_PORT 覆盖。
     #
     # socketTimeout=3000：网络层保险丝。MySQL 驱动默认 0（无限等），一旦网络丢包/连接
     #   卡死，客户端会一直挂在 read 上——此时 MAX_EXECUTION_TIME 帮不了（SQL 没到服务端），
@@ -21,9 +26,9 @@ spring:
     #   语义是「两次网络读之间的静默上限」，对非流式查询等同于语句总时长上限。
     #   取 3000 与 hikari.connection-timeout 对齐；比它更小的值会误伤后台报表/批量写。
     # connectTimeout=3000：建连阶段的 TCP 超时（默认 0 时，对端丢包会等到系统默认 20s+）。
-    url: jdbc:mysql://127.0.0.1:3306/rtb?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true&socketTimeout=3000&connectTimeout=3000
-    username: root
-    password:
+    url: jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/${DB_NAME:rtb}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true&socketTimeout=3000&connectTimeout=3000
+    username: ${DB_USER:root}
+    password: ${DB_PASSWORD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
       pool-name: rtbHikari
