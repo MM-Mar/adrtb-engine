@@ -29,6 +29,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * 队列满时 {@code offer()} 返回 false，直接丢弃这条明细（可采样），<b>绝不阻塞、绝不抛异常</b>。
  * 兜底 / 空广告这类低价值明细本就是最先可丢的；正常负载（数十 QPS）下队列几乎不会满。
  *
+ * <p><b>落库失败的处理（批次隔离）</b>：批量 INSERT 失败时<b>不整批丢弃</b>——那会让一条
+ * 坏数据带走同批最多 499 条正常明细。改为降级逐条重试：坏行被跳过并计入 {@code rejected}，
+ * 其余照常落库。SQL 使用 {@code INSERT IGNORE}，重试不会产生重复行，也把「非空/超长/重复主键」
+ * 这类单行数据问题降级为告警而非异常。
+ *
  * <p><b>与 billing_event 的分级</b>：计费事件走 Kafka（不可丢），竞价明细走本地队列（可丢）。
  * 同一份数据按「丢了有没有业务后果」分两条不同的管道，这是本项目最核心的设计取舍。
  */
@@ -59,9 +64,11 @@ public class BidDetailBuffer implements InitializingBean, DisposableBean {
     private volatile boolean running = true;
     private final AtomicLong dropped = new AtomicLong(0);
     private final AtomicLong flushed = new AtomicLong(0);
+    /** 降级逐条重试后仍被数据库拒绝的行数（坏数据，非整批丢弃） */
+    private final AtomicLong rejected = new AtomicLong(0);
 
     private static final String SQL =
-            "INSERT INTO bid_log (request_id, ad_id, advertiser_id, slot_code, region, age, gender, interests, "
+            "INSERT IGNORE INTO bid_log (request_id, ad_id, advertiser_id, slot_code, region, age, gender, interests, "
                     + "candidate_cnt, match_cnt, has_ad, win_bid, pay_price, "
                     + "cost_ms, candidate_cost, filter_cost, sort_cost, bill_cost, bid_at) "
                     + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
@@ -116,6 +123,11 @@ public class BidDetailBuffer implements InitializingBean, DisposableBean {
 
     public long flushedTotal() {
         return flushed.get();
+    }
+
+    /** 降级逐条重试后仍被 DB 拒绝的行数（坏数据，不是整批丢弃） */
+    public long rejectedTotal() {
+        return rejected.get();
     }
 
     /**
@@ -188,6 +200,9 @@ public class BidDetailBuffer implements InitializingBean, DisposableBean {
 
     private void flush(List<BidLog> batch) {
         int n = batch.size();
+        if (n == 0) {
+            return;
+        }
         List<Object[]> params = new ArrayList<>(n);
         for (BidLog l : batch) {
             params.add(toParams(l));
@@ -195,9 +210,29 @@ public class BidDetailBuffer implements InitializingBean, DisposableBean {
         try {
             jdbc.batchUpdate(SQL, params);
             flushed.addAndGet(n);
+            return;
         } catch (Exception e) {
-            // 落库失败：丢弃本批（明细可丢），记录但不影响主链路
-            log.error("批量落 bid_log 失败（丢弃本批 {} 条）: {}", n, e.getMessage());
+            // 批量失败不能整批丢弃——否则一条坏数据会带走同批最多 499 条正常明细。
+            // 降级为逐条重试（SQL 已是 INSERT IGNORE，重试不会产生重复行）。
+            log.warn("批量落 bid_log 失败（{} 条），降级逐条重试: {}", n, e.getMessage());
+        }
+
+        int ok = 0;
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            try {
+                jdbc.update(SQL, params.get(i));
+                ok++;
+            } catch (Exception e) {
+                bad++;
+                log.warn("单条 bid_log 落库失败（跳过）requestId={}: {}",
+                        batch.get(i).getRequestId(), e.getMessage());
+            }
+        }
+        flushed.addAndGet(ok);
+        if (bad > 0) {
+            long total = rejected.addAndGet(bad);
+            log.warn("bid_log 降级重试结果：成功 {} 条，拒绝 {} 条；累计 rejected={}", ok, bad, total);
         }
     }
 

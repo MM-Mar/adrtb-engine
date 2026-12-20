@@ -312,8 +312,10 @@ public class BidService {
             log.setAdvertiserId(r.getWinner() != null ? r.getWinner().getAdvertiserId() : null);
             log.setSlotCode(req.getSlotCode());
             log.setRegion(req.getRegion());
-            log.setAge(req.getAge());
-            log.setGender(req.getGender());
+            // bid_log.age / gender 为 NOT NULL：画像缺失时写 0（gender 的 0 本身就表示 unknown，
+            // age 的 0 表示「未上报」），避免整批明细因单条 null 一起失败。
+            log.setAge(req.getAge() != null ? req.getAge() : 0);
+            log.setGender(req.getGender() != null ? req.getGender() : 0);
             log.setInterests(req.getInterests() != null ? req.getInterests() : "");
             log.setCandidateCnt(r.getCandidateCnt());
             log.setMatchCnt(r.getMatchCnt());
