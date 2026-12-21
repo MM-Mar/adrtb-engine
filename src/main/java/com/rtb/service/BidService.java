@@ -184,7 +184,19 @@ public class BidService {
         // ③ 二价计费（Vickrey）+ fall-through
         //    候选已按出价降序（SQL ORDER BY a.bid DESC）。
         //    胜出者 = 沿降序第一个预算充足的候选；成交价 = min(胜出者出价, 次高出价 + 最小加价)。
-        //    套 Redis 熔断 + 整体 deadline 约束：Redis 挂 / 预算耗尽 / 阶段超期 → 兜底。
+        //
+        //    <b>「次高价」的口径（语义 A，刻意如此，勿轻易改）</b>：
+        //    取候选列表中<b>紧邻的下一位</b>的出价，<b>不</b>预探测它是否还剩预算。
+        //    也就是说，若第 i+1 名已预算耗尽、本次会扣款失败，它仍然参与第 i 名的
+        //    成交价计算。原因：
+        //      · 热路径预算：预探测余额需要额外一次 Redis 往返（或 pipeline），
+        //        与 spring.data.redis.timeout(200ms) 的子预算冲突；
+        //      · 该差异只存活「一次请求」：余额不足的候选会被 ExhaustedBuffer 回写
+        //        ad.status=3，下一次检索的 WHERE a.status=1 就把它排除，不会再进计费循环；
+        //      · 真实拍卖里「第二高出价」指拍卖过程中真实发生的出价，
+        //        付不起的竞拍者本不该进入计价的讨论，这里是工程上的近似。
+        //    如果用 B 口径（跳过付不起的候选取下一个有效价），需要先做全量余额预探测，
+        //    属于架构级改动，不在本分支范围。
         // ---------------------------------------------------------
         Ad winner = null;
         BigDecimal payPrice = null;
@@ -201,11 +213,8 @@ public class BidService {
                 break;
             }
             Ad candidate = matched.get(i);
-            // 二价成交价：次高出价 + 最小加价，且不超过自身出价
-            BigDecimal secondBid = (i + 1 < matched.size())
-                    ? matched.get(i + 1).getBid()      // 下一名（次高）的出价
-                    : candidate.getBid();               // 仅一名候选，次高=自身
-            BigDecimal price = secondBid.add(minIncrement).min(candidate.getBid());
+            // 二价成交价：次高出价 + 最小加价，且不超过自身出价（口径见 secondPrice 与 ③ 段注释）
+            BigDecimal price = secondPrice(matched, i, minIncrement);
 
             boolean deducted = false;
             boolean redisFailed = false;
@@ -371,6 +380,26 @@ public class BidService {
             log.warn("候选检索失败（超时/异常），走兜底: {} - {}", e.getClass().getSimpleName(), e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 二价成交价计算（纯函数，便于单测锁定语义）。
+     *
+     * <p>公式 {@code min(本候选出价, 次高出价 + 最小加价)}。其中「次高价」按<b>语义 A</b>
+     * 取候选列表中紧邻的下一位出价，<b>不</b>预探测其预算是否充足——即付不起的次名
+     * 依然计入成交价。完整理由见 {@link #bid} 的 ③ 段注释。
+     *
+     * @param matched   已按出价降序排列的候选
+     * @param index     当前被尝试扣款的候选下标
+     * @param increment 最小加价单位（元）
+     * @return 本次扣减金额；只有一名候选时次高取自身，成交价 = 自身出价
+     */
+    static BigDecimal secondPrice(List<Ad> matched, int index, BigDecimal increment) {
+        Ad candidate = matched.get(index);
+        BigDecimal secondBid = (index + 1 < matched.size())
+                ? matched.get(index + 1).getBid()   // 下一名（次高）的出价
+                : candidate.getBid();                // 仅一名候选，次高=自身
+        return secondBid.add(increment).min(candidate.getBid());
     }
 
     /** 兜底广告出口：Redis 优先，失败回退静态常量。hasAd=1、fallback=true、不计二价 */
