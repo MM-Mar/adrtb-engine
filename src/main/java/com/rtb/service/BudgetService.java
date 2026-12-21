@@ -85,7 +85,29 @@ public class BudgetService {
     }
 
     private String spentKey(Long adId) {
-        return "spent:" + adId + ":" + LocalDate.now().format(DATE_FMT);
+        return spentKey(adId, LocalDate.now().format(DATE_FMT));
+    }
+
+    private String spentKey(Long adId, String date) {
+        return "spent:" + adId + ":" + date;
+    }
+
+    /**
+     * 重置某广告「当日」的预算消耗：删除今天的 {@code budget:} 与 {@code spent:} 两个 key。
+     *
+     * <p>删除后下一次检索/扣减会按 {@code ad.daily_budget} 重新播种（{@link #warmBudgets}
+     * 的 SET NX 或 Lua 里的惰性播种），等价于「今天重新开始花预算」。
+     * 跨天 key 名不同，因此这里只影响当天，不会动到其它日期分桶。
+     *
+     * <p>用途：管理端「重置当日预算」接口——配合把 {@code ad.status=3} 改回 1，
+     * 才能让预算耗尽的广告真正恢复投放（只改状态不改 Redis，下一轮扣减会立刻再次失败）。
+     *
+     * @return 被删除的 key 数（0~2）
+     */
+    public long resetDailyBudget(Long adId) {
+        String date = LocalDate.now().format(DATE_FMT);
+        Long deleted = redis.delete(Arrays.asList(budgetKey(adId, date), spentKey(adId, date)));
+        return deleted == null ? 0L : deleted;
     }
 
     /**

@@ -93,4 +93,14 @@ public class AdAdminController {
         adAdminService.changeStatus(id, status);
         return ApiResponse.ok(Map.of("id", id, "status", status));
     }
+
+    /**
+     * 重置当日预算：删除 Redis 中今天的 budget/spent key，并把「已耗尽」广告恢复为在投。
+     * 用于预算耗尽后当天想立刻恢复投放（自然跨天的恢复由每日定时任务负责）。
+     */
+    @PostMapping("/{id}/budget/reset")
+    public ApiResponse<Map<String, Object>> resetBudget(@PathVariable Long id) {
+        long deletedKeys = adAdminService.resetBudget(id);
+        return ApiResponse.ok(Map.of("id", id, "deletedKeys", deletedKeys));
+    }
 }

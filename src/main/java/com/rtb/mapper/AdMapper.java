@@ -112,6 +112,17 @@ public interface AdMapper {
     // KEY idx_ad_dir(ad_id, dim_type)），补完需重新 EXPLAIN 复核检索计划未变。
     // =====================================================================
 
+    /**
+     * 每日恢复：把系统标记为「已耗尽」的广告（status=3）全部改回在投（status=1）。
+     *
+     * <p>预算 key 按天分桶（{@code budget:{adId}:{yyyyMMdd}}），跨天后 Redis 侧预算自动
+     * 恢复为 {@code ad.daily_budget}；但 {@code ad.status=3} 是 MySQL 里的持久状态，
+     * 若不回写，这些广告会被检索 SQL 的 {@code WHERE a.status = 1} 永久排除。
+     * 由每日定时任务调用，返回本次恢复的广告数。
+     */
+    @Update("UPDATE ad SET status = 1 WHERE status = 3")
+    int resetExhaustedToActive();
+
     /** 按主键查广告，不存在返回 null */
     Ad selectById(@Param("id") Long id);
 

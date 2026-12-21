@@ -29,11 +29,15 @@ public class AdAdminService {
     private static final int STATUS_ACTIVE = 1;
     /** 2 暂停 */
     private static final int STATUS_PAUSED = 2;
+    /** 3 已耗尽（系统状态） */
+    private static final int STATUS_EXHAUSTED = 3;
 
     private final AdMapper adMapper;
+    private final BudgetService budgetService;
 
-    public AdAdminService(AdMapper adMapper) {
+    public AdAdminService(AdMapper adMapper, BudgetService budgetService) {
         this.adMapper = adMapper;
+        this.budgetService = budgetService;
     }
 
     /**
@@ -141,8 +145,8 @@ public class AdAdminService {
      * <p><b>一个必须知道的坑</b>：把 3 改回 1 <b>并不能真正恢复投放</b>。
      * 因为预算耗尽的根因在 Redis 里——{@code spent:{adId}:{yyyyMMdd}} 的计数仍是满的，
      * 下一次竞价扣减还是失败，广告会被立刻重新标记为 3。
-     * 真正的恢复要先重置预算（清掉当日 spent 计数），那是预算管理接口的职责，
-     * 不在这个接口里悄悄做，避免调用方以为「改个状态就恢复了」。
+     * 当天想立刻恢复请用 {@link #resetBudget(Long)}（清掉当日预算 key 并把状态改回 1）；
+     * 自然跨天后由 {@link ExhaustedAdRecoveryJob} 每日自动恢复。
      */
     @Transactional
     public void changeStatus(Long id, Integer status) {
@@ -153,6 +157,31 @@ public class AdAdminService {
         Ad ad = mustGet(id);
         adMapper.updateStatus(id, status);
         log.info("广告 id={} 状态 {} -> {}", id, ad.getStatus(), status);
+    }
+
+    /**
+     * 重置当日预算：删除 Redis 中今天的 {@code budget:} / {@code spent:} key，
+     * 并把「已耗尽」(status=3) 的广告恢复为「在投」(status=1)。
+     *
+     * <p>两个动作缺一不可：只清 Redis 不改状态，检索 SQL 的 {@code WHERE a.status=1}
+     * 仍会排除它；只改状态不清 Redis，下一次扣减会立刻再次失败并被重新标成 3。
+     *
+     * <p>若广告是「暂停」(status=2)，只清 Redis、保持暂停——暂停是运营的手动决定，
+     * 不应被预算重置顺带改成在投。
+     *
+     * @return 被删除的 Redis key 数（0~2，0 表示当日还没有产生过预算 key）
+     */
+    public long resetBudget(Long id) {
+        Ad ad = mustGet(id);
+        long deleted = budgetService.resetDailyBudget(id);
+        if (ad.getStatus() != null && ad.getStatus() == STATUS_EXHAUSTED) {
+            adMapper.updateStatus(id, STATUS_ACTIVE);
+            log.info("广告 id={} 预算重置：清理 Redis key {} 个，状态 3 -> 1", id, deleted);
+        } else {
+            log.info("广告 id={} 预算重置：清理 Redis key {} 个，状态保持 {}（非已耗尽）",
+                    id, deleted, ad.getStatus());
+        }
+        return deleted;
     }
 
     /** 取广告，不存在直接抛 404，避免各处重复判空 */
