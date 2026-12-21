@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import com.rtb.entity.Ad;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -46,14 +47,21 @@ public class BudgetService {
      * KEYS[2] = spent:{adId}:{date}  累计消耗(分)
      * ARGV[1] = 本次扣减额(分)
      * ARGV[2] = 日预算(分)，key 缺失时用于播种
+     * ARGV[3] = 播种时给 key 设置的 TTL（秒）
      * 返回：1 = 扣减成功；0 = 余额不足（含播种后仍不足）
+     *
+     * <p><b>为什么 SET 必须带 EX</b>：没有 TTL 的 key 会永久留在 Redis；一旦
+     * {@link BudgetKeyCleaner} 某天失败或未运行，旧日期分桶会无限累积，
+     * Redis（noeviction）被写满后所有写命令被拒 → 预算扣减全面失败。
+     * 给播种 key 设 TTL 是「即使清理任务挂了也不会爆内存」的最后一道保险，
+     * 与 {@code warmBudgets} 的 SET NX + TTL 口径一致。
      */
     private static final String DEDUCT_LUA =
             "local bal = redis.call('GET', KEYS[1])\n" +
             "if not bal then\n" +
             "  bal = ARGV[2]\n" +
-            "  redis.call('SET', KEYS[1], bal)\n" +
-            "  redis.call('SET', KEYS[2], 0)\n" +
+            "  redis.call('SET', KEYS[1], bal, 'EX', ARGV[3])\n" +
+            "  redis.call('SET', KEYS[2], 0, 'EX', ARGV[3])\n" +
             "end\n" +
             "local amt = tonumber(ARGV[1])\n" +
             "local remain = tonumber(bal)\n" +
@@ -143,7 +151,8 @@ public class BudgetService {
         List<String> keys = Arrays.asList(budgetKey(adId), spentKey(adId));
         Long result = redis.execute(DEDUCT_SCRIPT, keys,
                 String.valueOf(toCents(amount)),
-                String.valueOf(toCents(dailyBudget)));
+                String.valueOf(toCents(dailyBudget)),
+                String.valueOf(keyTtlSeconds));
         return result != null && result == 1L;
     }
 
@@ -183,9 +192,16 @@ public class BudgetService {
         });
     }
 
-    /** 金额统一以「分」为单位存进 Redis，避免 double 的浮点误差 */
+    /**
+     * 金额统一以「分」为单位存进 Redis，避免 double 的浮点误差。
+     *
+     * <p>用 {@code setScale(0, HALF_UP)} 显式舍入，而不是 {@code longValue()} 截断：
+     * {@code ad.bid} 是 DECIMAL(10,4)，例如 0.5150 元截断成 51 分、HALF_UP 成 52 分。
+     * 截断是「一律向下取整」的隐式行为，而四舍五入是可预期、可写进文档的规则；
+     * 扣减、余额、对账三处统一走这一个函数，口径不会分叉。
+     */
     private static long toCents(BigDecimal yuan) {
-        return yuan.movePointRight(2).longValue();
+        return yuan.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValue();
     }
 
     /** 分 -> 元 */
@@ -194,7 +210,10 @@ public class BudgetService {
     }
 
     private void initIfAbsent(Long adId, BigDecimal dailyBudget) {
-        redis.opsForValue().setIfAbsent(budgetKey(adId), String.valueOf(toCents(dailyBudget)));
+        // 与 warmBudgets 口径一致：只在 key 不存在时播种，且必须带 TTL，
+        // 否则这条「冷启动」路径会留下永不过期的预算 key。
+        redis.opsForValue().setIfAbsent(budgetKey(adId), String.valueOf(toCents(dailyBudget)),
+                Duration.ofSeconds(keyTtlSeconds));
     }
 
     /**
